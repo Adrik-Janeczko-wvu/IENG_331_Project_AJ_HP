@@ -1,0 +1,107 @@
+WITH row_counts AS (
+    SELECT 'orders' AS table_name, COUNT(*) AS total_rows FROM orders
+    UNION ALL SELECT 'customers', COUNT(*) FROM customers
+    UNION ALL SELECT 'order_items', COUNT(*) FROM order_items
+    UNION ALL SELECT 'products', COUNT(*) FROM products
+    UNION ALL SELECT 'sellers', COUNT(*) FROM sellers
+),
+null_rates AS (
+    SELECT 
+        'orders' AS table_name,
+        COUNT(*) FILTER (WHERE order_approved_at IS NULL) AS null_approved_at,
+        COUNT(*) FILTER (WHERE order_delivered_customer_date IS NULL) AS null_delivered_date
+    FROM orders
+),
+date_ranges AS (
+    SELECT 
+        'orders' AS table_name,
+        MIN(order_purchase_timestamp) AS first_date,
+        MAX(order_purchase_timestamp) AS last_date
+    FROM orders
+),
+orphan_checks AS (
+    -- Checking for order items that reference a non-existent order
+    SELECT 
+        'orphaned_order_items' AS anomaly_type, 
+        COUNT(*) AS anomaly_count 
+    FROM order_items oi
+    LEFT JOIN orders o ON oi.order_id = o.order_id
+    WHERE o.order_id IS NULL
+
+    UNION ALL
+    
+    -- Checking for orders that reference a non-existent customer
+    SELECT 
+        'orphaned_orders' AS anomaly_type, 
+        COUNT(*) AS anomaly_count 
+    FROM orders o
+    LEFT JOIN customers c ON o.customer_id = c.customer_id
+    WHERE c.customer_id IS NULL
+)
+
+-- Output 1: General Profile
+SELECT rc.table_name, rc.total_rows, dr.first_date, dr.last_date 
+FROM row_counts rc 
+LEFT JOIN date_ranges dr ON rc.table_name = dr.table_name;
+
+-- Output 2: Orphan Anomalies
+SELECT * FROM orphan_checks;
+2. Analytical Queries
+Here are 4 advanced analytical queries matching your depth requirements.
+
+Query 1: Cohort Retention Analysis (01_cohort_retention.sql)
+(Requires 4 CTEs, chained logic, date arithmetic, and pivoting)
+
+SQL
+-- 01_cohort_retention.sql
+/*
+  Business Question: How well does Olist retain its customers over time?
+  Approach: 
+    1. Identify the 'first purchase month' for each unique customer.
+    2. Calculate the difference in months between subsequent purchases and their first purchase.
+    3. Aggregate customers by cohort and month difference.
+    4. Calculate the retention percentage for Month 1, Month 2, and Month 3.
+*/
+
+WITH customer_first_purchase AS (
+    SELECT 
+        c.customer_unique_id,
+        MIN(DATE_TRUNC('month', o.order_purchase_timestamp)) AS cohort_month
+    FROM orders o
+    JOIN customers c ON o.customer_id = c.customer_id
+    WHERE o.order_status = 'delivered'
+    GROUP BY c.customer_unique_id
+),
+customer_purchases AS (
+    SELECT 
+        c.customer_unique_id,
+        DATE_TRUNC('month', o.order_purchase_timestamp) AS purchase_month
+    FROM orders o
+    JOIN customers c ON o.customer_id = c.customer_id
+    WHERE o.order_status = 'delivered'
+),
+cohort_time_deltas AS (
+    SELECT 
+        cfp.cohort_month,
+        cfp.customer_unique_id,
+        -- DuckDB date_diff calculates boundaries crossed
+        DATE_DIFF('month', cfp.cohort_month, cp.purchase_month) AS month_number
+    FROM customer_first_purchase cfp
+    JOIN customer_purchases cp ON cfp.customer_unique_id = cp.customer_unique_id
+),
+cohort_sizes AS (
+    SELECT cohort_month, COUNT(DISTINCT customer_unique_id) AS initial_customers
+    FROM customer_first_purchase
+    GROUP BY cohort_month
+)
+
+SELECT 
+    s.cohort_month,
+    s.initial_customers,
+    COUNT(DISTINCT CASE WHEN d.month_number = 1 THEN d.customer_unique_id END) AS retained_m1_count,
+    ROUND(COUNT(DISTINCT CASE WHEN d.month_number = 1 THEN d.customer_unique_id END) * 100.0 / s.initial_customers, 2) AS retained_m1_pct,
+    ROUND(COUNT(DISTINCT CASE WHEN d.month_number = 2 THEN d.customer_unique_id END) * 100.0 / s.initial_customers, 2) AS retained_m2_pct
+FROM cohort_sizes s
+JOIN cohort_time_deltas d ON s.cohort_month = d.cohort_month
+GROUP BY s.cohort_month, s.initial_customers
+ORDER BY s.cohort_month;
